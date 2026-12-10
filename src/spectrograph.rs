@@ -26,22 +26,14 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::cache::colormap_lut_12bit;
+use crate::cache::{LUT_F32_STEPS, LUT12_SIZE, colormap_lut_12bit, colormap_lut_f32};
 use crate::err::{SpectrographError, try_vec};
 use crate::mla::fmla;
-use crate::normalizer::{
-    normalize_power, normalize_power_f32, normalize_real, normalize_real_12bit,
-};
-use crate::{Interpolator, SpectroSample, SpectrographFrame, SpectrographOptions};
+use crate::normalizer::{NormFloat, PowerCell, UnitSink, normalize, unit};
+use crate::{Interpolator, SpectrographFrame, SpectrographOptions};
 use num_complex::Complex;
-use num_traits::AsPrimitive;
 use pic_scale::{ImageSize, ImageStore, ImageStoreMut, Resampling};
 use std::sync::Arc;
-
-#[inline(always)]
-fn normalized_to_intensity(x: f32) -> f32 {
-    x * 255.
-}
 
 pub(crate) struct ColormapHandle<'a> {
     pub(crate) r_slice: &'a [f32],
@@ -51,433 +43,248 @@ pub(crate) struct ColormapHandle<'a> {
 }
 
 impl ColormapHandle<'_> {
+    /// Color at `x` in `[0, 1]`, interpolated linearly between the two nearest table entries.
     #[inline(always)]
     pub(crate) fn interpolate(&self, x: f32) -> [u8; 3] {
-        let a = (x * self.cap).floor();
-        let b = self.cap.min(a.ceil());
-        let f = fmla(x, self.cap, -a);
-        let new_r0 = self.r_slice[a as usize];
-        let new_g0 = self.g_slice[a as usize];
-        let new_b0 = self.b_slice[a as usize];
-
-        let new_r1 = self.r_slice[b as usize];
-        let new_g1 = self.g_slice[b as usize];
-        let new_b1 = self.b_slice[b as usize];
-        [
-            normalized_to_intensity(fmla(new_r1 - new_r0, f, new_r0)).round() as u8,
-            normalized_to_intensity(fmla(new_g1 - new_g0, f, new_g0)).round() as u8,
-            normalized_to_intensity(fmla(new_b1 - new_b0, f, new_b0)).round() as u8,
-        ]
+        let pos = (x * self.cap).max(0.).min(self.cap);
+        let a = pos.floor();
+        let f = pos - a;
+        let i0 = a as usize;
+        let i1 = (i0 + 1).min(self.r_slice.len() - 1);
+        let lerp = |s: &[f32]| (fmla(s[i1] - s[i0], f, s[i0]) * 255.).round() as u8;
+        [lerp(self.r_slice), lerp(self.g_slice), lerp(self.b_slice)]
     }
 }
 
 fn validate_plan<T: Copy, const N: usize>(
-    plan: Arc<Resampling<T, N>>,
+    plan: &Resampling<T, N>,
     src: ImageSize,
     dst: ImageSize,
 ) -> Result<(), SpectrographError> {
     if plan.source_size() != src {
-        return Err(SpectrographError::Generic(
-            format!(
-                "Invalid source size in passed context, expected {:?}, but got {:?}",
-                src,
-                plan.source_size(),
-            )
-            .to_string(),
-        ));
+        return Err(SpectrographError::Generic(format!(
+            "Invalid source size in passed context, expected {:?}, but got {:?}",
+            src,
+            plan.source_size(),
+        )));
     }
     if plan.target_size() != dst {
-        return Err(SpectrographError::Generic(
-            format!(
-                "Invalid target size in passed context, expected {:?}, but got {:?}",
-                dst,
-                plan.target_size()
-            )
-            .to_string(),
-        ));
+        return Err(SpectrographError::Generic(format!(
+            "Invalid target size in passed context, expected {:?}, but got {:?}",
+            dst,
+            plan.target_size()
+        )));
     }
     Ok(())
 }
 
+/// Writes one row of packed `[r, g, b, 255]` colors as RGB (`N = 3`) or RGBA (`N = 4`).
 #[inline(always)]
-fn apply_lut_row<const N: usize>(src_row: &[u16], dst_row: &mut [u8], lut: &[[u8; 3]]) {
-    for (&src_px, px) in src_row
+fn write_row<S: Copy, const N: usize>(src: &[S], dst: &mut [u8], color: impl Fn(S) -> u32) {
+    if N == 4 {
+        for (&s, px) in src.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+            *px = color(s).to_le_bytes();
+        }
+        return;
+    }
+    // RGB: four pixels as three 32-bit words.
+    let (src4, src_tail) = src.as_chunks::<4>();
+    let (dst12, dst_tail) = dst.as_chunks_mut::<12>();
+    for (s, d) in src4.iter().zip(dst12.iter_mut()) {
+        let c0 = color(s[0]) & 0x00ff_ffff;
+        let c1 = color(s[1]) & 0x00ff_ffff;
+        let c2 = color(s[2]) & 0x00ff_ffff;
+        let c3 = color(s[3]) & 0x00ff_ffff;
+        let w0 = c0 | (c1 << 24);
+        let w1 = (c1 >> 8) | (c2 << 16);
+        let w2 = (c2 >> 16) | (c3 << 8);
+        d[0..4].copy_from_slice(&w0.to_le_bytes());
+        d[4..8].copy_from_slice(&w1.to_le_bytes());
+        d[8..12].copy_from_slice(&w2.to_le_bytes());
+    }
+    for (&s, px) in src_tail
         .iter()
-        .zip(dst_row.as_chunks_mut::<N>().0.iter_mut())
+        .zip(dst_tail.as_chunks_mut::<3>().0.iter_mut())
     {
-        let new_rgb = lut[src_px as usize];
-        px[0] = new_rgb[0];
-        px[1] = new_rgb[1];
-        px[2] = new_rgb[2];
-        if N == 4 {
-            px[3] = 255;
-        }
+        let c = color(s).to_le_bytes();
+        *px = [c[0], c[1], c[2]];
     }
 }
 
-#[inline(always)]
-fn apply_lut_row_f32<const N: usize>(src_row: &[f32], dst_row: &mut [u8], lut: &[[u8; 3]; 65536]) {
-    for (&src_px, px) in src_row
-        .iter()
-        .zip(dst_row.as_chunks_mut::<N>().0.iter_mut())
-    {
-        let new_rgb = lut[((src_px.min(1.) * 8192.0) as u16) as usize];
-        px[0] = new_rgb[0];
-        px[1] = new_rgb[1];
-        px[2] = new_rgb[2];
-        if N == 4 {
-            px[3] = 255;
-        }
-    }
-}
-
-fn build_f32_lut(handle: &ColormapHandle<'_>) -> Box<[[u8; 3]; 65536]> {
-    let mut lut = Box::new([[0u8; 3]; 65536]);
-    for (i, dst) in lut[..8193].iter_mut().enumerate() {
-        *dst = handle.interpolate(i as f32 / 8192.0);
-    }
-    lut
-}
-
-fn draw_scalogram_color_impl<T: SpectroSample, const N: usize>(
-    frame: &SpectrographFrame<Complex<T>>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError>
-where
-    f64: AsPrimitive<T>,
-{
-    if frame.width == 0 || frame.height == 0 {
-        return Err(SpectrographError::ZeroBaseSized);
-    }
-
-    if frame.data.len()
-        != (frame.width as isize)
-            .checked_mul(frame.height as isize)
-            .ok_or(SpectrographError::PointerOverflow)? as usize
-    {
-        return Err(SpectrographError::InvalidFrameSize(
-            frame.width * frame.height,
-            frame.data.len(),
-        ));
-    }
-
-    let out_width = options.out_width;
-    let out_height = options.out_height;
-
-    let _ = (out_height as isize)
-        .checked_mul(out_width as isize)
-        .ok_or(SpectrographError::PointerOverflow)?;
-
-    let (r_slice, g_slice, b_slice) = options.colormap.colorset();
-
-    assert_eq!(r_slice.len(), g_slice.len());
-    assert_eq!(r_slice.len(), b_slice.len());
-
-    let handle = ColormapHandle {
-        r_slice,
-        g_slice,
-        b_slice,
-        cap: r_slice.len() as f32 - 1.,
-    };
-
-    if options.interpolator != Interpolator::Fast {
-        let norm = normalize_power_f32(frame.data.as_ref(), options.normalizer, frame.width)?;
-        let mut img = try_vec![0u8; out_width * out_height * N];
-        let resizing_plan = options
-            .context
-            .map(|x| Ok(x.scaler_accurate.clone()))
-            .unwrap_or_else(|| {
-                let resizer = pic_scale::Scaler::new(options.interpolator.to_pic_scale())
-                    .set_multi_step_upsampling(true);
-                resizer
-                    .plan_planar_resampling_f32(
-                        ImageSize::new(frame.width, frame.height),
-                        ImageSize::new(out_width, out_height),
-                    )
-                    .map_err(|x| SpectrographError::Generic(x.to_string()))
-            })?;
-
-        validate_plan(
-            resizing_plan.clone(),
-            ImageSize::new(frame.width, frame.height),
-            ImageSize::new(out_width, out_height),
-        )?;
-
-        let mut resized = ImageStoreMut::<f32, 1>::alloc(out_width, out_height);
-        let s_frame = ImageStore::<f32, 1>::borrow(&norm, frame.width, frame.height)
+/// Resamples a normalized frame with `plan` and colors it.
+fn resample_and_color<S: UnitSink + std::fmt::Debug, const N: usize>(
+    norm: &[S],
+    src_size: ImageSize,
+    dst_size: ImageSize,
+    plan: &Resampling<S, 1>,
+    bit_depth: usize,
+    color: impl Fn(S) -> u32,
+) -> Result<Vec<u8>, SpectrographError> {
+    validate_plan(plan, src_size, dst_size)?;
+    let row_bytes = dst_size.width * N;
+    let mut img = try_vec![0u8; row_bytes * dst_size.height];
+    let mut resized =
+        ImageStoreMut::<S, 1>::try_alloc_with_depth(dst_size.width, dst_size.height, bit_depth)
             .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-        resizing_plan
-            .resample(&s_frame, &mut resized)
-            .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-
-        let lut = build_f32_lut(&handle);
-
-        for (src_row, dst_row) in resized
-            .buffer
-            .borrow()
-            .chunks_exact(out_width)
-            .zip(img.chunks_exact_mut(out_width * N))
-        {
-            apply_lut_row_f32::<N>(src_row, dst_row, &lut);
-        }
-
-        return Ok(img);
-    }
-
-    let norm = normalize_power(frame.data.as_ref(), options.normalizer, frame.width)?;
-    let mut img = try_vec![0u8; out_width * out_height * N];
-
-    let resizing_plan = options
-        .context
-        .map(|x| Ok(x.scaler.clone()))
-        .unwrap_or_else(|| {
-            let resizer = pic_scale::Scaler::new(options.interpolator.to_pic_scale())
-                .set_multi_step_upsampling(true);
-            resizer
-                .plan_planar_resampling16(
-                    ImageSize::new(frame.width, frame.height),
-                    ImageSize::new(out_width, out_height),
-                    12,
-                )
-                .map_err(|x| SpectrographError::Generic(x.to_string()))
-        })?;
-
-    validate_plan(
-        resizing_plan.clone(),
-        ImageSize::new(frame.width, frame.height),
-        ImageSize::new(out_width, out_height),
-    )?;
-
-    let mut resized = ImageStoreMut::<u16, 1>::alloc_with_depth(out_width, out_height, 12);
-    let s_frame = ImageStore::<u16, 1>::borrow(&norm, frame.width, frame.height)
+    let s_frame = ImageStore::<S, 1>::borrow(norm, src_size.width, src_size.height)
         .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-    resizing_plan
-        .resample(&s_frame, &mut resized)
+    plan.resample(&s_frame, &mut resized)
         .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-
-    let lut = colormap_lut_12bit(options.colormap);
-
     for (src_row, dst_row) in resized
         .buffer
         .borrow()
-        .chunks_exact(out_width)
-        .zip(img.chunks_exact_mut(out_width * N))
+        .chunks_exact(dst_size.width)
+        .zip(img.chunks_exact_mut(row_bytes))
     {
-        apply_lut_row::<N>(src_row, dst_row, lut);
+        write_row::<S, N>(src_row, dst_row, &color);
     }
-
     Ok(img)
 }
 
-fn draw_scalogram_real_color_impl<T: SpectroSample, const N: usize>(
-    frame: &SpectrographFrame<T>,
+/// Normalizes, resamples and colors a frame. `accurate` selects resampling in `f32` instead
+/// of 12-bit integers.
+fn render<T: NormFloat, P: PowerCell<T> + Clone, const N: usize>(
+    frame: &SpectrographFrame<P>,
     options: SpectrographOptions,
+    accurate: bool,
 ) -> Result<Vec<u8>, SpectrographError>
 where
-    f64: AsPrimitive<T>,
+    [P]: ToOwned<Owned = Vec<P>>,
 {
-    if frame.width == 0 || frame.height == 0 {
+    let (width, height) = (frame.width, frame.height);
+    let (out_width, out_height) = (options.out_width, options.out_height);
+    if width == 0 || height == 0 || out_width == 0 || out_height == 0 {
         return Err(SpectrographError::ZeroBaseSized);
     }
-    if frame.data.len()
-        != (frame.width as isize)
-            .checked_mul(frame.height as isize)
-            .ok_or(SpectrographError::PointerOverflow)? as usize
-    {
-        return Err(SpectrographError::InvalidFrameSize(
-            frame.width * frame.height,
-            frame.data.len(),
-        ));
+    let cells = width
+        .checked_mul(height)
+        .ok_or(SpectrographError::PointerOverflow)?;
+    if frame.data.len() != cells {
+        return Err(SpectrographError::InvalidFrameSize(cells, frame.data.len()));
     }
-
-    let out_width = options.out_width;
-    let out_height = options.out_height;
-
-    let _ = (out_height as isize)
-        .checked_mul(out_width as isize)
+    out_width
+        .checked_mul(out_height)
+        .and_then(|x| x.checked_mul(N))
         .ok_or(SpectrographError::PointerOverflow)?;
 
-    let (r_slice, g_slice, b_slice) = options.colormap.colorset();
-
-    assert_eq!(r_slice.len(), g_slice.len());
-    assert_eq!(r_slice.len(), b_slice.len());
-
-    let mut img = try_vec![0u8; out_width * out_height * N];
-
-    let handle = ColormapHandle {
-        r_slice,
-        g_slice,
-        b_slice,
-        cap: r_slice.len() as f32 - 1.,
+    let src_size = ImageSize::new(width, height);
+    let dst_size = ImageSize::new(out_width, out_height);
+    let scaler = || {
+        pic_scale::Scaler::new(options.interpolator.to_pic_scale()).set_multi_step_upsampling(true)
     };
 
-    if options.interpolator == Interpolator::SuperHighQuality {
-        let norm = normalize_real(frame.data.as_ref(), options.normalizer, frame.width)?;
-        let resizing_plan = options
-            .context
-            .map(|x| Ok(x.scaler_accurate.clone()))
-            .unwrap_or_else(|| {
-                let resizer = pic_scale::Scaler::new(options.interpolator.to_pic_scale())
-                    .set_multi_step_upsampling(true);
-                resizer
-                    .plan_planar_resampling_f32(
-                        ImageSize::new(frame.width, frame.height),
-                        ImageSize::new(out_width, out_height),
-                    )
-                    .map_err(|x| SpectrographError::Generic(x.to_string()))
-            })?;
+    if accurate {
+        let norm = normalize::<T, P, f32>(frame.data.as_ref(), options.normalizer, width)?;
+        let plan: Arc<Resampling<f32, 1>> = match &options.context {
+            Some(ctx) => ctx.scaler_accurate.clone(),
+            None => scaler()
+                .plan_planar_resampling_f32(src_size, dst_size)
+                .map_err(|x| SpectrographError::Generic(x.to_string()))?,
+        };
+        let lut = colormap_lut_f32(options.colormap);
+        resample_and_color::<f32, N>(&norm, src_size, dst_size, plan.as_ref(), 0, |x| {
+            // Resampling may overshoot [0, 1].
+            lut[((unit(x) * LUT_F32_STEPS as f32 + 0.5) as usize).min(LUT_F32_STEPS)]
+        })
+    } else {
+        let norm = normalize::<T, P, u16>(frame.data.as_ref(), options.normalizer, width)?;
+        let plan: Arc<Resampling<u16, 1>> = match &options.context {
+            Some(ctx) => ctx.scaler.clone(),
+            None => scaler()
+                .plan_planar_resampling16(src_size, dst_size, 12)
+                .map_err(|x| SpectrographError::Generic(x.to_string()))?,
+        };
+        let lut = colormap_lut_12bit(options.colormap);
+        resample_and_color::<u16, N>(&norm, src_size, dst_size, plan.as_ref(), 12, |x| {
+            lut[(x as usize).min(LUT12_SIZE - 1)]
+        })
+    }
+}
 
-        validate_plan(
-            resizing_plan.clone(),
-            ImageSize::new(frame.width, frame.height),
-            ImageSize::new(out_width, out_height),
-        )?;
-
-        let mut resized = ImageStoreMut::<f32, 1>::alloc_with_depth(out_width, out_height, 12);
-        let s_frame = ImageStore::<f32, 1>::borrow(&norm, frame.width, frame.height)
-            .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-        resizing_plan
-            .resample(&s_frame, &mut resized)
-            .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-
-        let lut = build_f32_lut(&handle);
-
-        for (src_row, dst_row) in resized
-            .buffer
-            .borrow()
-            .chunks_exact(out_width)
-            .zip(img.chunks_exact_mut(out_width * N))
-        {
-            apply_lut_row_f32::<N>(src_row, dst_row, &lut);
+macro_rules! renderer {
+    ($(#[$doc:meta])* $name:ident, $cell:ty, $float:ty, $channels:expr, $accurate:expr) => {
+        $(#[$doc])*
+        pub fn $name(
+            frame: &SpectrographFrame<$cell>,
+            options: SpectrographOptions,
+        ) -> Result<Vec<u8>, SpectrographError> {
+            let accurate = $accurate(options.interpolator);
+            render::<$float, $cell, $channels>(frame, options, accurate)
         }
-
-        return Ok(img);
-    }
-
-    let norm = normalize_real_12bit(frame.data.as_ref(), options.normalizer, frame.width)?;
-
-    let resizing_plan = options
-        .context
-        .map(|x| Ok(x.scaler.clone()))
-        .unwrap_or_else(|| {
-            let resizer = pic_scale::Scaler::new(options.interpolator.to_pic_scale())
-                .set_multi_step_upsampling(true);
-            resizer
-                .plan_planar_resampling16(
-                    ImageSize::new(frame.width, frame.height),
-                    ImageSize::new(out_width, out_height),
-                    12,
-                )
-                .map_err(|x| SpectrographError::Generic(x.to_string()))
-        })?;
-
-    validate_plan(
-        resizing_plan.clone(),
-        ImageSize::new(frame.width, frame.height),
-        ImageSize::new(out_width, out_height),
-    )?;
-
-    let mut resized = ImageStoreMut::<u16, 1>::alloc_with_depth(out_width, out_height, 12);
-    let s_frame = ImageStore::<u16, 1>::borrow(&norm, frame.width, frame.height)
-        .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-    resizing_plan
-        .resample(&s_frame, &mut resized)
-        .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-
-    let lut = colormap_lut_12bit(options.colormap);
-
-    for (src_row, dst_row) in resized
-        .buffer
-        .borrow()
-        .chunks_exact(out_width)
-        .zip(img.chunks_exact_mut(out_width * N))
-    {
-        apply_lut_row::<N>(src_row, dst_row, lut);
-    }
-
-    Ok(img)
+    };
 }
 
-fn rgbx_spectrograph_f32<const S: usize>(
-    frame: &SpectrographFrame<Complex<f32>>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    draw_scalogram_color_impl::<f32, S>(frame, options)
+// Complex frames resample in f32 for every interpolator but `Fast`.
+fn complex_accurate(i: Interpolator) -> bool {
+    i != Interpolator::Fast
 }
 
-fn rgbx_spectrograph_f64<const S: usize>(
-    frame: &SpectrographFrame<Complex<f64>>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    draw_scalogram_color_impl::<f64, S>(frame, options)
+// Real frames resample in f32 only for `SuperHighQuality`.
+fn real_accurate(i: Interpolator) -> bool {
+    i == Interpolator::SuperHighQuality
 }
 
-fn rgbx_real_spectrograph_f32<const S: usize>(
-    frame: &SpectrographFrame<f32>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    draw_scalogram_real_color_impl::<f32, S>(frame, options)
-}
-
-fn rgbx_real_spectrograph_f64<const S: usize>(
-    frame: &SpectrographFrame<f64>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    draw_scalogram_real_color_impl::<f64, S>(frame, options)
-}
-
-pub fn rgb_spectrograph_f32(
-    frame: &SpectrographFrame<Complex<f32>>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_spectrograph_f32::<3>(frame, options)
-}
-
-pub fn rgb_spectrograph_f64(
-    frame: &SpectrographFrame<Complex<f64>>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_spectrograph_f64::<3>(frame, options)
-}
-
-pub fn rgba_spectrograph_f32(
-    frame: &SpectrographFrame<Complex<f32>>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_spectrograph_f32::<4>(frame, options)
-}
-
-pub fn rgba_spectrograph_f64(
-    frame: &SpectrographFrame<Complex<f64>>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_spectrograph_f64::<4>(frame, options)
-}
-
-pub fn rgb_real_spectrograph_f32(
-    frame: &SpectrographFrame<f32>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_real_spectrograph_f32::<3>(frame, options)
-}
-
-pub fn rgb_real_spectrograph_f64(
-    frame: &SpectrographFrame<f64>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_real_spectrograph_f64::<3>(frame, options)
-}
-
-pub fn rgba_real_spectrograph_f32(
-    frame: &SpectrographFrame<f32>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_real_spectrograph_f32::<4>(frame, options)
-}
-
-pub fn rgba_real_spectrograph_f64(
-    frame: &SpectrographFrame<f64>,
-    options: SpectrographOptions,
-) -> Result<Vec<u8>, SpectrographError> {
-    rgbx_real_spectrograph_f64::<4>(frame, options)
-}
+renderer!(
+    /// Renders a frame of complex `f32` coefficients as RGB, 3 bytes per pixel, rows top to bottom.
+    rgb_spectrograph_f32,
+    Complex<f32>,
+    f32,
+    3,
+    complex_accurate
+);
+renderer!(
+    /// Renders a frame of complex `f64` coefficients as RGB, 3 bytes per pixel, rows top to bottom.
+    rgb_spectrograph_f64,
+    Complex<f64>,
+    f64,
+    3,
+    complex_accurate
+);
+renderer!(
+    /// Renders a frame of complex `f32` coefficients as RGBA (alpha 255), rows top to bottom.
+    rgba_spectrograph_f32,
+    Complex<f32>,
+    f32,
+    4,
+    complex_accurate
+);
+renderer!(
+    /// Renders a frame of complex `f64` coefficients as RGBA (alpha 255), rows top to bottom.
+    rgba_spectrograph_f64,
+    Complex<f64>,
+    f64,
+    4,
+    complex_accurate
+);
+renderer!(
+    /// Renders a frame of real `f32` values as RGB; the power of a cell is `v²`.
+    rgb_real_spectrograph_f32,
+    f32,
+    f32,
+    3,
+    real_accurate
+);
+renderer!(
+    /// Renders a frame of real `f64` values as RGB; the power of a cell is `v²`.
+    rgb_real_spectrograph_f64,
+    f64,
+    f64,
+    3,
+    real_accurate
+);
+renderer!(
+    /// Renders a frame of real `f32` values as RGBA (alpha 255); the power of a cell is `v²`.
+    rgba_real_spectrograph_f32,
+    f32,
+    f32,
+    4,
+    real_accurate
+);
+renderer!(
+    /// Renders a frame of real `f64` values as RGBA (alpha 255); the power of a cell is `v²`.
+    rgba_real_spectrograph_f64,
+    f64,
+    f64,
+    4,
+    real_accurate
+);
