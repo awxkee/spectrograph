@@ -31,57 +31,79 @@ use crate::Colormap;
 use crate::spectrograph::ColormapHandle;
 use std::sync::OnceLock;
 
-pub(crate) fn colormap_lut_12bit(colormap: Colormap) -> &'static [[u8; 3]; 65536] {
-    fn build(colormap: Colormap) -> Box<[[u8; 3]; 65536]> {
-        let (r_slice, g_slice, b_slice) = colormap.colorset();
-        let handle = ColormapHandle {
-            r_slice,
-            g_slice,
-            b_slice,
-            cap: r_slice.len() as f32 - 1.,
-        };
-        let mut lut = Box::new([[0u8; 3]; 65536]);
-        const S: f32 = 1. / 4095.;
-        for (i, dst) in lut[..4096].iter_mut().enumerate() {
-            *dst = handle.interpolate(i as f32 * S);
+/// Entries of the LUT used for 12-bit resampled values: index `i` holds the color at `i / 4095`.
+pub(crate) const LUT12_SIZE: usize = 4096;
+/// Entries of the LUT used for `f32` resampled values: index `i` holds the color at `i / 8192`.
+pub(crate) const LUT_F32_STEPS: usize = 8192;
+pub(crate) const LUT_F32_SIZE: usize = LUT_F32_STEPS + 1;
+
+/// Color packed as little-endian `[r, g, b, 255]`.
+fn pack(rgb: [u8; 3]) -> u32 {
+    u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 255])
+}
+
+fn build<const SIZE: usize>(colormap: Colormap) -> Box<[u32; SIZE]> {
+    let (r_slice, g_slice, b_slice) = colormap.colorset();
+    let handle = ColormapHandle {
+        r_slice,
+        g_slice,
+        b_slice,
+        cap: r_slice.len() as f32 - 1.,
+    };
+    let mut lut = Box::new([0u32; SIZE]);
+    let scale = 1. / (SIZE - 1) as f32;
+    for (i, dst) in lut.iter_mut().enumerate() {
+        *dst = pack(handle.interpolate(i as f32 * scale));
+    }
+    lut
+}
+
+macro_rules! cached_lut {
+    ($colormap:expr, $size:expr) => {{
+        macro_rules! cell {
+            ($variant:expr) => {{
+                static CELL: OnceLock<Box<[u32; $size]>> = OnceLock::new();
+                CELL.get_or_init(|| build::<{ $size }>($variant))
+            }};
         }
-        lut
-    }
+        match $colormap {
+            Colormap::Inferno => cell!(Colormap::Inferno),
+            Colormap::Magma => cell!(Colormap::Magma),
+            Colormap::Plasma => cell!(Colormap::Plasma),
+            Colormap::Viridis => cell!(Colormap::Viridis),
+            Colormap::Turbo => cell!(Colormap::Turbo),
+            Colormap::Jet => cell!(Colormap::Jet),
+            Colormap::Cividis => cell!(Colormap::Cividis),
+            Colormap::Ocean => cell!(Colormap::Ocean),
+            Colormap::Pink => cell!(Colormap::Pink),
+            Colormap::Spring => cell!(Colormap::Spring),
+            Colormap::Summer => cell!(Colormap::Summer),
+            Colormap::Twilight => cell!(Colormap::Twilight),
+            Colormap::TwilightShifted => cell!(Colormap::TwilightShifted),
+            Colormap::Winter => cell!(Colormap::Winter),
+            Colormap::Hot => cell!(Colormap::Hot),
+            Colormap::Cool => cell!(Colormap::Cool),
+            Colormap::Grays => cell!(Colormap::Grays),
+            Colormap::CoolWarm => cell!(Colormap::CoolWarm),
+            Colormap::Spectral => cell!(Colormap::Spectral),
+            Colormap::Copper => cell!(Colormap::Copper),
+            Colormap::Bone => cell!(Colormap::Bone),
+            Colormap::Hsv => cell!(Colormap::Hsv),
+            Colormap::Afmhot => cell!(Colormap::Afmhot),
+            Colormap::Rdbu => cell!(Colormap::Rdbu),
+            Colormap::Cubehelix => cell!(Colormap::Cubehelix),
+            Colormap::Gnuplot2 => cell!(Colormap::Gnuplot2),
+            Colormap::Terrain => cell!(Colormap::Terrain),
+        }
+    }};
+}
 
-    macro_rules! cached {
-        ($variant:expr) => {{
-            static CELL: OnceLock<Box<[[u8; 3]; 65536]>> = OnceLock::new();
-            CELL.get_or_init(|| build($variant))
-        }};
-    }
+/// LUT for 12-bit values, built once per colormap.
+pub(crate) fn colormap_lut_12bit(colormap: Colormap) -> &'static [u32; LUT12_SIZE] {
+    cached_lut!(colormap, LUT12_SIZE)
+}
 
-    match colormap {
-        Colormap::Inferno => cached!(Colormap::Inferno),
-        Colormap::Magma => cached!(Colormap::Magma),
-        Colormap::Plasma => cached!(Colormap::Plasma),
-        Colormap::Viridis => cached!(Colormap::Viridis),
-        Colormap::Turbo => cached!(Colormap::Turbo),
-        Colormap::Jet => cached!(Colormap::Jet),
-        Colormap::Cividis => cached!(Colormap::Cividis),
-        Colormap::Ocean => cached!(Colormap::Ocean),
-        Colormap::Pink => cached!(Colormap::Pink),
-        Colormap::Spring => cached!(Colormap::Spring),
-        Colormap::Summer => cached!(Colormap::Summer),
-        Colormap::Twilight => cached!(Colormap::Twilight),
-        Colormap::TwilightShifted => cached!(Colormap::TwilightShifted),
-        Colormap::Winter => cached!(Colormap::Winter),
-        Colormap::Hot => cached!(Colormap::Hot),
-        Colormap::Cool => cached!(Colormap::Cool),
-        Colormap::Grays => cached!(Colormap::Grays),
-        Colormap::CoolWarm => cached!(Colormap::CoolWarm),
-        Colormap::Spectral => cached!(Colormap::Spectral),
-        Colormap::Copper => cached!(Colormap::Copper),
-        Colormap::Bone => cached!(Colormap::Bone),
-        Colormap::Hsv => cached!(Colormap::Hsv),
-        Colormap::Afmhot => cached!(Colormap::Afmhot),
-        Colormap::Rdbu => cached!(Colormap::Rdbu),
-        Colormap::Cubehelix => cached!(Colormap::Cubehelix),
-        Colormap::Gnuplot2 => cached!(Colormap::Gnuplot2),
-        Colormap::Terrain => cached!(Colormap::Terrain),
-    }
+/// LUT for `f32` values in `[0, 1]`, built once per colormap.
+pub(crate) fn colormap_lut_f32(colormap: Colormap) -> &'static [u32; LUT_F32_SIZE] {
+    cached_lut!(colormap, LUT_F32_SIZE)
 }

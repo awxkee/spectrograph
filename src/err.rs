@@ -27,17 +27,24 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/// Errors that can occur during the detrending process.
+/// Errors returned by the renderers.
 #[derive(Debug)]
 pub enum SpectrographError {
     /// Indicates a failure to allocate the memory required for the resulting vector.
     /// The associated value is the requested size (`usize`) of the allocation.
     Allocation(usize),
+    /// An error reported by the resampler, or a context that does not fit the frame.
     Generic(String),
+    /// Not produced by this crate; kept for compatibility.
     FftError(String),
+    /// `data.len()` (second value) differs from `width * height` (first value).
     InvalidFrameSize(usize, usize),
+    /// The frame or the output image has a zero dimension.
     ZeroBaseSized,
+    /// A size computation overflowed `usize`.
     PointerOverflow,
+    /// A normalizer parameter is out of range (for example a `DecibelsDb` floor at or above 0 dB).
+    InvalidNormalizer(String),
 }
 
 impl Display for SpectrographError {
@@ -55,6 +62,7 @@ impl Display for SpectrographError {
             SpectrographError::PointerOverflow => {
                 f.write_str("Pointer overflow while calculations were performed")
             }
+            SpectrographError::InvalidNormalizer(msg) => f.write_str(msg),
         }
     }
 }

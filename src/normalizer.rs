@@ -26,766 +26,324 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+//! Maps spectrogram cells to `[0, 1]` before resampling.
+//!
+//! Every normalizer is a function of the power `p = |X|²` of a cell. Statistics (the peak
+//! power, the mean power) are taken over the finite cells only, and the ratio of a cell to them
+//! is formed in the precision of the input, so the image does not depend on the overall scale of
+//! the data (no absolute floors, no `f32` overflow of `f64` data). NaN cells are drawn as 0,
+//! `+inf` cells as 1.
 use crate::err::{SpectrographError, try_vec};
 use crate::mla::fmla;
 use crate::{Normalizer, SpectroSample};
 use num_complex::Complex;
-use num_traits::{AsPrimitive, One, Zero};
-use pxfm::{f_log1pf, f_log10f, f_tanhf};
+use num_traits::AsPrimitive;
+use pxfm::{f_log1p, f_log1pf, f_log10f, f_tanhf};
 
-pub(crate) fn normalize_power<T: SpectroSample>(
-    coeffs: &[Complex<T>],
-    normalizer: Normalizer,
-    width: usize,
-) -> Result<Vec<u16>, SpectrographError>
-where
-    f64: AsPrimitive<T>,
-{
-    const SCALE: f32 = 4095.0;
-
-    let mut output = try_vec![0u16; coeffs.len()];
-
-    match normalizer {
-        Normalizer::Power => {
-            let mut max = T::zero();
-            // temp pass: store raw power as f32 reinterpreted — we need a scratch buffer
-            let mut scratch = try_vec![0.0f32; coeffs.len()];
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let p = fmla(v.re, v.re, v.im * v.im);
-                    max = max.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv: f32 = if max > T::zero() {
-                SCALE / max.as_()
-            } else {
-                0.0
-            };
-            for (dst, v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = (v * inv).clamp(0.0, SCALE).round() as u16;
-            }
-        }
-
-        Normalizer::Magnitude => {
-            let mut max = T::zero();
-            let mut scratch = try_vec![0.0f32; coeffs.len()];
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let m = fmla(v.re, v.re, v.im * v.im).sqrt();
-                    max = max.max(m);
-                    *dst = m.as_();
-                }
-            }
-            let inv = if max > T::zero() {
-                SCALE / max.as_()
-            } else {
-                0.0
-            };
-            for (dst, v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = (v * inv).clamp(0.0, SCALE).round() as u16;
-            }
-        }
-
-        Normalizer::PowerSqrt => {
-            let mut max_power = T::zero();
-            let mut scratch = try_vec![0.0f32; coeffs.len()];
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let p = fmla(v.re, v.re, v.im * v.im);
-                    max_power = max_power.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv = if max_power > T::zero() {
-                SCALE / max_power.sqrt().as_()
-            } else {
-                0.0f32
-            };
-            for (dst, v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = (v.sqrt() * inv).clamp(0.0, SCALE).round() as u16;
-            }
-        }
-
-        Normalizer::DecibelsDb { floor_db } => {
-            let floor = floor_db;
-            let recip_floor = -SCALE / floor;
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let power: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    let db = if power > 1e-10 {
-                        10.0 * f_log10f(power)
-                    } else {
-                        floor
-                    };
-                    *dst = ((db - floor) * recip_floor).clamp(0.0, SCALE).round() as u16;
-                }
-            }
-        }
-
-        Normalizer::LogMagnitude => {
-            let mut max = 0.0f32;
-            let mut scratch = try_vec![0.0f32; coeffs.len()];
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let m: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    let lm = f_log1pf(m);
-                    max = max.max(lm);
-                    *dst = lm;
-                }
-            }
-            let inv = if max > 0.0 { SCALE / max } else { 0.0 };
-            for (dst, v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = (v * inv).clamp(0.0, SCALE).round() as u16;
-            }
-        }
-
-        Normalizer::MeanNormalized => {
-            let mut sum = 0.0f32;
-            let mut scratch = try_vec![0.0f32; coeffs.len()];
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let p: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    sum += p;
-                    *dst = p;
-                }
-            }
-            let mean = if coeffs.is_empty() {
-                1.0
-            } else {
-                sum / coeffs.len() as f32
-            };
-            let inv = if mean > 1e-10 { SCALE / mean } else { 0.0 };
-            for (dst, v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = (v * inv).clamp(0.0, SCALE).round() as u16;
-            }
-        }
-
-        Normalizer::LocalMax { radius } => {
-            let mut scratch = try_vec![0.0f32; coeffs.len()];
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    *dst = fmla(v.re, v.re, v.im * v.im).as_();
-                }
-            }
-            let source = scratch.clone();
-            for (i, (dst, &val)) in output.iter_mut().zip(scratch.iter()).enumerate() {
-                let lo = i.saturating_sub(radius);
-                let hi = (i + radius + 1).min(source.len());
-                let local_max = source[lo..hi].iter().cloned().fold(0.0f32, f32::max);
-                *dst = if local_max > 1e-10 {
-                    (val / local_max * SCALE).clamp(0.0, SCALE).round() as u16
-                } else {
-                    0
-                };
-            }
-        }
-        Normalizer::Tanh { gain } => {
-            let inv_tanh_gain = 1.0 / f_tanhf(gain);
-            let mut output = try_vec![0u16; coeffs.len()];
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let power: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    *dst = (f_tanhf(power * gain) * inv_tanh_gain * SCALE)
-                        .clamp(0.0, SCALE)
-                        .round() as u16;
-                }
-            }
-        }
-    }
-    Ok(output)
+/// Floating point type a frame can hold, with the few operations normalization needs.
+pub(crate) trait NormFloat: SpectroSample + AsPrimitive<f64> {
+    fn log1p(self) -> Self;
+    fn finite(self) -> bool;
 }
 
-pub(crate) fn normalize_power_f32<T: SpectroSample>(
-    coeffs: &[Complex<T>],
-    normalizer: Normalizer,
-    width: usize,
-) -> Result<Vec<f32>, SpectrographError>
-where
-    f64: AsPrimitive<T>,
-{
-    let mut output = try_vec![f32::zero(); coeffs.len()];
-
-    match normalizer {
-        Normalizer::Power => {
-            let mut max = T::zero();
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let p = fmla(v.re, v.re, v.im * v.im);
-                    max = max.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv: f32 = if max > T::zero() {
-                1f32 / max.as_()
-            } else {
-                0.0
-            };
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::Magnitude => {
-            let mut max = T::zero();
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let m = fmla(v.re, v.re, v.im * v.im).sqrt();
-                    max = max.max(m);
-                    *dst = m.as_();
-                }
-            }
-            let inv = if max > T::zero() {
-                1.0 / max.as_()
-            } else {
-                0.0
-            };
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::PowerSqrt => {
-            // sqrt(power) = magnitude, but normalized against sqrt(max_power)
-            // rather than max_magnitude — subtly different scaling
-            let mut max_power = T::zero();
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let p = fmla(v.re, v.re, v.im * v.im);
-                    max_power = max_power.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv = if max_power > T::zero() {
-                1f32 / max_power.sqrt().as_()
-            } else {
-                0f32
-            };
-            for v in output.iter_mut() {
-                *v = ((*v).sqrt() * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::DecibelsDb { floor_db } => {
-            let floor = floor_db;
-            let recip_floor = -1f32 / floor;
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let power: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    let db = if power > 1e-10 {
-                        10.0 * f_log10f(power)
-                    } else {
-                        floor
-                    };
-                    // map [floor_db, 0] → [0, 1]
-                    *dst = ((db - floor) * recip_floor).min(1.0).max(0.0);
-                }
-            }
-            // already normalized by construction, no second pass needed
-        }
-
-        Normalizer::LogMagnitude => {
-            let mut max = 0.0f32;
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let m: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    let lm = f_log1pf(m); // log(1 + magnitude²)
-                    max = max.max(lm);
-                    *dst = lm;
-                }
-            }
-            let inv = if max > 0.0 { 1.0 / max } else { 0.0 };
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::MeanNormalized => {
-            let mut sum = 0.0f32;
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let p: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    sum += p;
-                    *dst = p;
-                }
-            }
-            let mean = if coeffs.is_empty() {
-                1.0
-            } else {
-                sum / coeffs.len() as f32
-            };
-            let inv = if mean > 1e-10 { 1.0 / mean } else { 0.0 };
-            // clamp to [0,1] since individual bins can exceed the mean
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(0.0, 1.0);
-            }
-        }
-
-        Normalizer::LocalMax { radius } => {
-            // First pass: fill output with power
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    *dst = fmla(v.re, v.re, v.im * v.im).as_();
-                }
-            }
-            // Second pass: divide each bin by its local max
-            let source = output.clone();
-            for (i, dst) in output.iter_mut().enumerate() {
-                let lo = i.saturating_sub(radius);
-                let hi = (i + radius + 1).min(source.len());
-                let local_max = source[lo..hi].iter().cloned().fold(0.0f32, f32::max);
-                *dst = if local_max > 1e-10 {
-                    (*dst / local_max).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-            }
-        }
-        Normalizer::Tanh { gain } => {
-            let inv_tanh_gain = 1.0 / f_tanhf(gain);
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(coeffs.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let power: f32 = fmla(v.re, v.re, v.im * v.im).as_();
-                    *dst = (f_tanhf(power * gain) * inv_tanh_gain).clamp(0.0, 1.0);
-                }
-            }
-        }
-    }
-    Ok(output)
-}
-
-pub(crate) fn normalize_real<T: SpectroSample>(
-    frame: &[T],
-    normalizer: Normalizer,
-    width: usize,
-) -> Result<Vec<f32>, SpectrographError>
-where
-    f64: AsPrimitive<T>,
-{
-    let mut output = try_vec![f32::zero(); frame.len()];
-
-    match normalizer {
-        Normalizer::Power => {
-            let mut max = T::zero();
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let p = v * v;
-                    max = max.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv = if max > T::zero() {
-                1.0 / max.as_()
-            } else {
-                0.0
-            };
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::Magnitude => {
-            let mut max = T::zero();
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let m = v.abs();
-                    max = max.max(m);
-                    *dst = m.as_();
-                }
-            }
-            let inv = if max > T::zero() {
-                1.0 / max.as_()
-            } else {
-                0.0
-            };
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::PowerSqrt => {
-            let mut max_power = T::zero();
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let p = v * v;
-                    max_power = max_power.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv = if max_power > T::zero() {
-                1.0 / max_power.as_().sqrt()
-            } else {
-                0.0
-            };
-            for v in output.iter_mut() {
-                *v = ((*v).sqrt() * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::DecibelsDb { floor_db } => {
-            let floor = floor_db;
-            // find peak power for relative normalization (librosa-style)
-            let max_power = frame.iter().map(|&v| (v * v).as_()).fold(0.0f32, f32::max);
-            let max_power_recip = if max_power != 0. {
-                max_power.recip()
-            } else {
-                0.
-            };
-
-            let neg_rcp_floor = 1. / (-floor);
-
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let power: f32 = (v * v).as_();
-                    let db = if max_power > 1e-10 && power > 1e-10 {
-                        10.0 * f_log10f(power * max_power_recip)
-                    } else {
-                        floor
-                    };
-                    *dst = ((db - floor) * neg_rcp_floor).clamp(0.0, 1.0);
-                }
-            }
-        }
-
-        Normalizer::LogMagnitude => {
-            let mut max = 0.0f32;
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let p: f32 = (v * v).as_();
-                    let lm = f_log1pf(p);
-                    max = max.max(lm);
-                    *dst = lm;
-                }
-            }
-            let inv = if max > 0.0 { 1.0 / max } else { 0.0 };
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(f32::zero(), f32::one());
-            }
-        }
-
-        Normalizer::MeanNormalized => {
-            let mut sum = 0.0f32;
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let p: f32 = (v * v).as_();
-                    sum += p;
-                    *dst = p;
-                }
-            }
-            let mean = if frame.is_empty() {
-                1.0
-            } else {
-                sum / frame.len() as f32
-            };
-            let inv = if mean > 1e-10 { 1.0 / mean } else { 0.0 };
-            for v in output.iter_mut() {
-                *v = (*v * inv).clamp(0.0, 1.0);
-            }
-        }
-
-        Normalizer::LocalMax { radius } => {
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    *dst = (v * v).as_();
-                }
-            }
-            let source = output.clone();
-            for (i, dst) in output.iter_mut().enumerate() {
-                let lo = i.saturating_sub(radius);
-                let hi = (i + radius + 1).min(source.len());
-                let local_max = source[lo..hi].iter().cloned().fold(0.0f32, f32::max);
-                *dst = if local_max > 1e-10 {
-                    (*dst / local_max).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-            }
-        }
-        Normalizer::Tanh { gain } => {
-            let inv_tanh_gain = 1.0 / f_tanhf(gain);
-            for (dst, v) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let power: f32 = (v * v).as_();
-                    *dst = (f_tanhf(power * gain) * inv_tanh_gain).clamp(0.0, 1.0);
-                }
-            }
-        }
+impl NormFloat for f32 {
+    #[inline(always)]
+    fn log1p(self) -> Self {
+        f_log1pf(self)
     }
 
-    Ok(output)
+    #[inline(always)]
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
 }
 
-const BITS12_MAX: f32 = 4095.0; // 2^12 - 1
+impl NormFloat for f64 {
+    #[inline(always)]
+    fn log1p(self) -> Self {
+        f_log1p(self)
+    }
 
+    #[inline(always)]
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+}
+
+/// A cell of a frame: a complex coefficient or a real value.
+pub(crate) trait PowerCell<T>: Copy + Send + Sync {
+    /// `|x|²`.
+    fn power(self) -> T;
+}
+
+impl<T: NormFloat> PowerCell<T> for Complex<T> {
+    #[inline(always)]
+    fn power(self) -> T {
+        fmla(self.re, self.re, self.im * self.im)
+    }
+}
+
+impl PowerCell<f32> for f32 {
+    #[inline(always)]
+    fn power(self) -> f32 {
+        self * self
+    }
+}
+
+impl PowerCell<f64> for f64 {
+    #[inline(always)]
+    fn power(self) -> f64 {
+        self * self
+    }
+}
+
+/// Storage of a normalized value in `[0, 1]`: `f32` as is, `u16` as 12 bits.
+pub(crate) trait UnitSink: Copy + Default + Send + Sync + 'static {
+    fn from_unit(x: f32) -> Self;
+}
+
+impl UnitSink for f32 {
+    #[inline(always)]
+    fn from_unit(x: f32) -> Self {
+        x
+    }
+}
+
+pub(crate) const BITS12_MAX: f32 = 4095.0; // 2^12 - 1
+
+impl UnitSink for u16 {
+    #[inline(always)]
+    fn from_unit(x: f32) -> Self {
+        // x is in [0, 1]: round half up.
+        (x * BITS12_MAX + 0.5) as u16
+    }
+}
+
+/// Clamps to `[0, 1]`; NaN becomes 0 and `+inf` becomes 1.
 #[inline(always)]
-fn to_u12(v: f32) -> u16 {
-    (v.max(0.0).min(1.0) * BITS12_MAX).round() as u16
+pub(crate) fn unit(x: f32) -> f32 {
+    if x >= 0.0 { x.min(1.0) } else { 0.0 }
 }
 
-pub(crate) fn normalize_real_12bit<T: SpectroSample>(
-    frame: &[T],
+pub(crate) fn validate_normalizer(normalizer: Normalizer) -> Result<(), SpectrographError> {
+    match normalizer {
+        Normalizer::DecibelsDb { floor_db } if !(floor_db.is_finite() && floor_db < 0.0) => {
+            Err(SpectrographError::InvalidNormalizer(format!(
+                "DecibelsDb floor must be finite and below 0 dB, got {floor_db}"
+            )))
+        }
+        Normalizer::Tanh { gain } if !(gain.is_finite() && gain != 0.0) => {
+            Err(SpectrographError::InvalidNormalizer(format!(
+                "Tanh gain must be finite and non-zero, got {gain}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Largest finite power, or 0.
+fn finite_max<T: NormFloat, P: PowerCell<T>>(src: &[P]) -> T {
+    // Independent lanes so the reduction is not one serial compare-select chain.
+    const LANES: usize = 8;
+    let mut acc = [T::zero(); LANES];
+    let (chunks, tail) = src.as_chunks::<LANES>();
+    for chunk in chunks {
+        for (a, &v) in acc.iter_mut().zip(chunk.iter()) {
+            let p = v.power();
+            let p = if p.finite() { p } else { T::zero() };
+            *a = if p > *a { p } else { *a };
+        }
+    }
+    for (a, &v) in acc.iter_mut().zip(tail.iter()) {
+        let p = v.power();
+        let p = if p.finite() { p } else { T::zero() };
+        *a = if p > *a { p } else { *a };
+    }
+    acc.iter()
+        .fold(T::zero(), |m, &a| if a > m { a } else { m })
+}
+
+/// Ratio `p / max` in the precision of the input, as `f32`.
+#[derive(Copy, Clone)]
+struct Ratio<T> {
+    max: T,
+    inv: T,
+    use_inv: bool,
+}
+
+impl<T: NormFloat> Ratio<T> {
+    fn new(max: T) -> Self {
+        let inv = T::one() / max;
+        Ratio {
+            max,
+            inv,
+            // A subnormal peak has no finite reciprocal.
+            use_inv: max > T::zero() && inv.finite(),
+        }
+    }
+
+    #[inline(always)]
+    fn of(self, p: T) -> f32 {
+        if self.use_inv {
+            (p * self.inv).as_()
+        } else {
+            (p / self.max).as_()
+        }
+    }
+}
+
+/// Writes `f(power)` of every cell; input row `k` goes to output row `height - 1 - k`, so
+/// that the first row of the frame is drawn at the bottom of the image.
+#[inline(always)]
+fn map_cells<T: NormFloat, P: PowerCell<T>, O: UnitSink, F: Fn(T) -> f32>(
+    src: &[P],
+    out: &mut [O],
+    width: usize,
+    f: F,
+) {
+    for (src_row, dst_row) in src.chunks_exact(width).zip(out.rchunks_exact_mut(width)) {
+        map_row(src_row, dst_row, &f);
+    }
+}
+
+// Kept out of line: inlined into `map_cells`, LLVM loses that the rows do not overlap (the
+// output walks backwards) and runs the scalar fallback of the vectorized loop.
+#[inline(never)]
+fn map_row<T: NormFloat, P: PowerCell<T>, O: UnitSink, F: Fn(T) -> f32>(
+    src: &[P],
+    dst: &mut [O],
+    f: &F,
+) {
+    for (&v, d) in src.iter().zip(dst.iter_mut()) {
+        *d = O::from_unit(unit(f(v.power())));
+    }
+}
+
+/// Normalizes a frame of `width` columns to `[0, 1]`, flipping it vertically.
+pub(crate) fn normalize<T: NormFloat, P: PowerCell<T>, O: UnitSink>(
+    src: &[P],
     normalizer: Normalizer,
     width: usize,
-) -> Result<Vec<u16>, SpectrographError>
-where
-    f64: AsPrimitive<T>,
-{
+) -> Result<Vec<O>, SpectrographError> {
+    validate_normalizer(normalizer)?;
+    let mut out = try_vec![O::default(); src.len()];
+    if src.is_empty() || width == 0 {
+        return Ok(out);
+    }
+
     match normalizer {
         Normalizer::Power => {
-            let mut scratch = try_vec![0.0f32; frame.len()];
-            let mut max = T::zero();
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let p = v * v;
-                    max = max.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv = if max > T::zero() {
-                1.0 / max.as_()
-            } else {
-                0.0
-            };
-            let mut output = try_vec![0u16; frame.len()];
-            for (dst, &v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = to_u12(v * inv);
-            }
-            Ok(output)
+            let r = Ratio::new(finite_max(src));
+            map_cells(src, &mut out, width, |p| r.of(p));
         }
-
-        Normalizer::Magnitude => {
-            let mut scratch = try_vec![0.0f32; frame.len()];
-            let mut max = T::zero();
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, v) in dst.iter_mut().zip(v.iter()) {
-                    let m = v.abs();
-                    max = max.max(m);
-                    *dst = m.as_();
-                }
-            }
-            let inv = if max > T::zero() {
-                1.0 / max.as_()
-            } else {
-                0.0
-            };
-            let mut output = try_vec![0u16; frame.len()];
-            for (dst, &v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = to_u12(v * inv);
-            }
-            Ok(output)
-        }
-
-        Normalizer::PowerSqrt => {
-            let mut scratch = try_vec![0.0f32; frame.len()];
-            let mut max_power = T::zero();
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let p = v * v;
-                    max_power = max_power.max(p);
-                    *dst = p.as_();
-                }
-            }
-            let inv = if max_power > T::zero() {
-                1.0 / max_power.as_().sqrt()
-            } else {
-                0.0
-            };
-            let mut output = try_vec![0u16; frame.len()];
-            for (dst, &v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = to_u12(v.sqrt() * inv);
-            }
-            Ok(output)
-        }
-
-        Normalizer::LogMagnitude => {
-            let mut scratch = try_vec![0.0f32; frame.len()];
-            let mut max = 0.0f32;
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let lm = f_log1pf((v * v).as_());
-                    max = max.max(lm);
-                    *dst = lm;
-                }
-            }
-            let inv = if max > 0.0 { 1.0 / max } else { 0.0 };
-            let mut output = try_vec![0u16; frame.len()];
-            for (dst, &v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = to_u12(v * inv);
-            }
-            Ok(output)
-        }
-
-        Normalizer::MeanNormalized => {
-            let mut scratch = try_vec![0.0f32; frame.len()];
-            let mut sum = 0.0f32;
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    let p: f32 = (v * v).as_();
-                    sum += p;
-                    *dst = p;
-                }
-            }
-            let mean = if frame.is_empty() {
-                1.0
-            } else {
-                sum / frame.len() as f32
-            };
-            let inv = if mean > 1e-10 { 1.0 / mean } else { 0.0 };
-            let mut output = try_vec![0u16; frame.len()];
-            for (dst, &v) in output.iter_mut().zip(scratch.iter()) {
-                *dst = to_u12(v * inv);
-            }
-            Ok(output)
+        // sqrt(p / max p) = |x| / max |x|: PowerSqrt and Magnitude are the same mapping.
+        Normalizer::Magnitude | Normalizer::PowerSqrt => {
+            let r = Ratio::new(finite_max(src));
+            map_cells(src, &mut out, width, |p| r.of(p).sqrt());
         }
         Normalizer::DecibelsDb { floor_db } => {
-            let floor = floor_db;
-            let max_power = frame.iter().map(|&v| (v * v).as_()).fold(0.0f32, f32::max);
-            let max_power_recip = if max_power != 0. {
-                max_power.recip()
-            } else {
-                0.
-            };
-            let inv_range = if floor != 0.0 { 1.0 / (-floor) } else { 0.0 };
-            let mut output = try_vec![0u16; frame.len()];
-            for (chunks_out, chunks_in) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in chunks_out.iter_mut().zip(chunks_in.iter()) {
-                    let power: f32 = (v * v).as_();
-                    let db = if max_power > 1e-10 && power > 1e-10 {
-                        10.0 * f_log10f(power * max_power_recip)
-                    } else {
-                        floor
-                    };
-                    *dst = to_u12((db - floor) * inv_range);
-                }
-            }
-            Ok(output)
-        }
-        Normalizer::LocalMax { radius } => {
-            let mut scratch = try_vec![0.0f32; frame.len()];
-            for (dst, v) in scratch
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in dst.iter_mut().zip(v.iter()) {
-                    *dst = (v * v).as_();
-                }
-            }
-            let mut output = try_vec![0u16; frame.len()];
-            for (i, dst) in output.iter_mut().enumerate() {
-                let lo = i.saturating_sub(radius);
-                let hi = (i + radius + 1).min(scratch.len());
-                let local_max = scratch[lo..hi].iter().cloned().fold(0.0f32, f32::max);
-                *dst = to_u12(if local_max > 1e-10 {
-                    scratch[i] / local_max
+            // 10 log10(p / max p), mapped from [floor_db, 0] to [0, 1]. Cells below the floor
+            // (and NaN) skip the logarithm and are drawn as 0.
+            let r = Ratio::new(finite_max(src));
+            let ratio_floor = 10f32.powf(floor_db / 10.0);
+            let scale = -10.0 / floor_db;
+            map_cells(src, &mut out, width, |p| {
+                let x = r.of(p);
+                if x > ratio_floor {
+                    fmla(scale, f_log10f(x), 1.0)
                 } else {
                     0.0
+                }
+            });
+        }
+        Normalizer::LogMagnitude => {
+            // log1p(p) / log1p(max p)
+            let lmax = finite_max(src).log1p();
+            let r = Ratio::new(lmax);
+            map_cells(src, &mut out, width, |p| r.of(p.log1p()));
+        }
+        Normalizer::MeanNormalized => {
+            // p / mean p, with the mean over the finite cells.
+            let mut sum = 0f64;
+            let mut count = 0usize;
+            for &v in src.iter() {
+                let p = v.power();
+                if p.finite() {
+                    let p: f64 = p.as_();
+                    sum += p;
+                    count += 1;
+                }
+            }
+            let mean = if count > 0 { sum / count as f64 } else { 0. };
+            let inv = 1. / mean;
+            if mean > 0. && inv.is_finite() {
+                map_cells(src, &mut out, width, |p: T| {
+                    let p: f64 = p.as_();
+                    (p * inv) as f32
+                });
+            } else {
+                map_cells(src, &mut out, width, |p: T| {
+                    let p: f64 = p.as_();
+                    (p / mean) as f32
                 });
             }
-            Ok(output)
+        }
+        Normalizer::LocalMax { radius } => {
+            local_max(src, &mut out, width, radius);
         }
         Normalizer::Tanh { gain } => {
             let inv_tanh_gain = 1.0 / f_tanhf(gain);
-            let mut output = try_vec![0u16; frame.len()];
-            for (chunks_out, chunks_in) in output
-                .rchunks_exact_mut(width)
-                .zip(frame.chunks_exact(width))
-            {
-                for (dst, &v) in chunks_out.iter_mut().zip(chunks_in.iter()) {
-                    let power: f32 = (v * v).as_();
-                    *dst = to_u12(f_tanhf(power * gain) * inv_tanh_gain);
-                }
+            map_cells(src, &mut out, width, |p| {
+                let p: f32 = p.as_();
+                f_tanhf(p * gain) * inv_tanh_gain
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Each cell divided by the largest cell within `radius` columns of it in the same row.
+fn local_max<T: NormFloat, P: PowerCell<T>, O: UnitSink>(
+    src: &[P],
+    out: &mut [O],
+    width: usize,
+    radius: usize,
+) {
+    let r = Ratio::new(finite_max(src));
+    // A window wider than the row covers the whole row.
+    let rad = radius.min(width);
+    let window = 2 * rad + 1;
+    let len = width + 2 * rad;
+    // Row padded with `rad` zeros on each side; powers are >= 0, so zeros never win the max.
+    let mut padded = vec![0f32; len];
+    // van Herk / Gil-Werman: prefix and suffix maxima within blocks of `window` cells.
+    let mut prefix = vec![0f32; len];
+    let mut suffix = vec![0f32; len];
+
+    for (src_row, dst_row) in src.chunks_exact(width).zip(out.rchunks_exact_mut(width)) {
+        for (&v, dst) in src_row.iter().zip(padded[rad..rad + width].iter_mut()) {
+            *dst = unit(r.of(v.power()));
+        }
+        for (block, (pre, suf)) in padded
+            .chunks(window)
+            .zip(prefix.chunks_mut(window).zip(suffix.chunks_mut(window)))
+        {
+            let mut m = 0f32;
+            for (&x, d) in block.iter().zip(pre.iter_mut()) {
+                m = m.max(x);
+                *d = m;
             }
-            Ok(output)
+            let mut m = 0f32;
+            for (&x, d) in block.iter().zip(suf.iter_mut()).rev() {
+                m = m.max(x);
+                *d = m;
+            }
+        }
+        // The window of column j is padded[j..j + window].
+        for (j, dst) in dst_row.iter_mut().enumerate() {
+            let wmax = suffix[j].max(prefix[j + window - 1]);
+            let x = padded[rad + j];
+            *dst = O::from_unit(if wmax > 0.0 { unit(x / wmax) } else { 0.0 });
         }
     }
 }

@@ -82,6 +82,9 @@ mod twilight_shifted;
 mod viridis;
 mod winter;
 
+/// Color maps, the same as the matplotlib color maps of the same name (`Grays` is `gray`,
+/// `Gnuplot2` is `gnuplot2`, `Rdbu` is `RdBu`). Colors between table entries are
+/// interpolated linearly; 0 maps to the first entry and 1 to the last.
 #[derive(Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq, Debug)]
 pub enum Colormap {
     Turbo,
