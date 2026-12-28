@@ -490,7 +490,7 @@ fn rgba_matches_rgb_and_upscales() {
         Interpolator::HighQuality,
         Interpolator::SuperHighQuality,
     ] {
-        for (ow, oh) in [(w, h), (101, 37), (5, 3)] {
+        for (ow, oh) in [(w, h), (101, 37), (5, 3), (769, 513)] {
             let mut o = options(ow, oh, Normalizer::Magnitude, interp);
             o.colormap = Colormap::Turbo;
             let rgb = rgb_spectrograph_f32(&frame, o.clone()).unwrap();
@@ -528,4 +528,44 @@ fn context_of_wrong_size_is_rejected() {
         rgb_spectrograph_f32(&frame, o),
         Err(SpectrographError::Generic(_))
     ));
+
+    // A native-size render skips resampling but still has to check both sizes.
+    for interp in [Interpolator::Fast, Interpolator::HighQuality] {
+        for (w, h, ow, oh) in [(2, 3, 3, 2), (3, 2, 2, 3)] {
+            let mut o = options(3, 2, Normalizer::Power, interp);
+            o.context = Some(create_context(interp, w, h, ow, oh).unwrap().into());
+            assert!(matches!(
+                rgb_spectrograph_f32(&frame, o),
+                Err(SpectrographError::Generic(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn large_render_matches_repeated_rows() {
+    // Cross all the parallel thresholds and end with a partial RGB group.
+    let (w, h) = (769, 513);
+    let mut rows: Vec<_> = (0..3 * w)
+        .map(|i| Complex::new((i % 67) as f32 / 67., (i % 17) as f32 / 17.))
+        .collect();
+    rows[0].re = f32::NAN;
+    rows[w].im = f32::INFINITY;
+    // Only the final row contains the finite peak.
+    rows[3 * w - 1].re = 4.;
+    let mut data = rows[..2 * w].repeat(h / 2);
+    data.extend_from_slice(&rows[2 * w..]);
+    for interp in [Interpolator::Fast, Interpolator::HighQuality] {
+        for n in [
+            Normalizer::Power,
+            Normalizer::DecibelsDb { floor_db: -80. },
+            Normalizer::LocalMax { radius: 7 },
+        ] {
+            let small = gray_c32(&rows, w, 3, n, interp);
+            let large = gray_c32(&data, w, h, n, interp);
+            let mut expected = small[..w].to_vec();
+            expected.extend_from_slice(&small[w..].repeat(h / 2));
+            assert!(large == expected, "{interp:?} {n:?}");
+        }
+    }
 }

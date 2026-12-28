@@ -36,6 +36,8 @@
 use crate::err::{SpectrographError, try_vec};
 use crate::mla::fmla;
 use crate::{Normalizer, SpectroSample};
+#[cfg(feature = "parallel")]
+use novtb::{ParallelZonedIterator, TbSliceMut};
 use num_complex::Complex;
 use num_traits::AsPrimitive;
 use pxfm::{f_log1p, f_log1pf, f_log10f, f_tanhf};
@@ -143,6 +145,25 @@ pub(crate) fn validate_normalizer(normalizer: Normalizer) -> Result<(), Spectrog
 
 /// Largest finite power, or 0.
 fn finite_max<T: NormFloat, P: PowerCell<T>>(src: &[P]) -> T {
+    #[cfg(feature = "parallel")]
+    if let Some(pool) = crate::worker_pool(src.len(), 128 * 1024) {
+        // Finite maxima can be reduced in any order. Keep the mean's sum sequential.
+        let mut peaks = [T::zero(); crate::MAX_THREADS];
+        let len = src.len().div_ceil(pool.thread_count());
+        peaks[..pool.thread_count()]
+            .tb_par_chunks_mut(1)
+            .for_each_enumerated(&pool, |i, peak| {
+                let start = i * len;
+                peak[0] = finite_max_chunk(&src[start..(start + len).min(src.len())]);
+            });
+        return peaks
+            .into_iter()
+            .fold(T::zero(), |m, a| if a > m { a } else { m });
+    }
+    finite_max_chunk(src)
+}
+
+fn finite_max_chunk<T: NormFloat, P: PowerCell<T>>(src: &[P]) -> T {
     // Independent lanes so the reduction is not one serial compare-select chain.
     const LANES: usize = 8;
     let mut acc = [T::zero(); LANES];
@@ -192,21 +213,40 @@ impl<T: NormFloat> Ratio<T> {
     }
 }
 
-/// Writes `f(power)` of every cell; input row `k` goes to output row `height - 1 - k`, so
-/// that the first row of the frame is drawn at the bottom of the image.
+/// Draw the first input row at the bottom. Each worker reuses its own scratch space.
+fn map_rows<P: Sync, O: Send, C: Send>(
+    src: &[P],
+    out: &mut [O],
+    width: usize,
+    init: impl Fn() -> C + Send + Sync,
+    map: impl Fn(&[P], &mut [O], &mut C) + Send + Sync,
+) {
+    #[cfg(feature = "parallel")]
+    if let Some(pool) = crate::worker_pool(src.len(), 64 * 1024) {
+        out.tb_par_chunks_exact_mut(width)
+            .for_each_enumerated_with_context(&pool, init, |i, scratch, dst| {
+                let end = src.len() - i * width;
+                map(&src[end - width..end], dst, scratch);
+            });
+        return;
+    }
+    let mut scratch = init();
+    for (src_row, dst_row) in src.chunks_exact(width).zip(out.rchunks_exact_mut(width)) {
+        map(src_row, dst_row, &mut scratch);
+    }
+}
+
 #[inline(always)]
-fn map_cells<T: NormFloat, P: PowerCell<T>, O: UnitSink, F: Fn(T) -> f32>(
+fn map_cells<T: NormFloat, P: PowerCell<T>, O: UnitSink, F: Fn(T) -> f32 + Sync>(
     src: &[P],
     out: &mut [O],
     width: usize,
     f: F,
 ) {
-    for (src_row, dst_row) in src.chunks_exact(width).zip(out.rchunks_exact_mut(width)) {
-        map_row(src_row, dst_row, &f);
-    }
+    map_rows(src, out, width, || (), |src, dst, _| map_row(src, dst, &f));
 }
 
-// Kept out of line: inlined into `map_cells`, LLVM loses that the rows do not overlap (the
+// Kept out of line: inlined into `map_rows`, LLVM loses that the rows do not overlap (the
 // output walks backwards) and runs the scalar fallback of the vectorized loop.
 #[inline(never)]
 fn map_row<T: NormFloat, P: PowerCell<T>, O: UnitSink, F: Fn(T) -> f32>(
@@ -315,35 +355,37 @@ fn local_max<T: NormFloat, P: PowerCell<T>, O: UnitSink>(
     let window = 2 * rad + 1;
     let len = width + 2 * rad;
     // Row padded with `rad` zeros on each side; powers are >= 0, so zeros never win the max.
-    let mut padded = vec![0f32; len];
     // van Herk / Gil-Werman: prefix and suffix maxima within blocks of `window` cells.
-    let mut prefix = vec![0f32; len];
-    let mut suffix = vec![0f32; len];
-
-    for (src_row, dst_row) in src.chunks_exact(width).zip(out.rchunks_exact_mut(width)) {
-        for (&v, dst) in src_row.iter().zip(padded[rad..rad + width].iter_mut()) {
-            *dst = unit(r.of(v.power()));
-        }
-        for (block, (pre, suf)) in padded
-            .chunks(window)
-            .zip(prefix.chunks_mut(window).zip(suffix.chunks_mut(window)))
-        {
-            let mut m = 0f32;
-            for (&x, d) in block.iter().zip(pre.iter_mut()) {
-                m = m.max(x);
-                *d = m;
+    map_rows(
+        src,
+        out,
+        width,
+        || std::array::from_fn(|_| vec![0f32; len]),
+        |src_row, dst_row, [padded, prefix, suffix]: &mut [_; 3]| {
+            for (&v, dst) in src_row.iter().zip(padded[rad..rad + width].iter_mut()) {
+                *dst = unit(r.of(v.power()));
             }
-            let mut m = 0f32;
-            for (&x, d) in block.iter().zip(suf.iter_mut()).rev() {
-                m = m.max(x);
-                *d = m;
+            for (block, (pre, suf)) in padded
+                .chunks(window)
+                .zip(prefix.chunks_mut(window).zip(suffix.chunks_mut(window)))
+            {
+                let mut m = 0f32;
+                for (&x, d) in block.iter().zip(pre.iter_mut()) {
+                    m = m.max(x);
+                    *d = m;
+                }
+                let mut m = 0f32;
+                for (&x, d) in block.iter().zip(suf.iter_mut()).rev() {
+                    m = m.max(x);
+                    *d = m;
+                }
             }
-        }
-        // The window of column j is padded[j..j + window].
-        for (j, dst) in dst_row.iter_mut().enumerate() {
-            let wmax = suffix[j].max(prefix[j + window - 1]);
-            let x = padded[rad + j];
-            *dst = O::from_unit(if wmax > 0.0 { unit(x / wmax) } else { 0.0 });
-        }
-    }
+            // The window of column j is padded[j..j + window].
+            for (j, dst) in dst_row.iter_mut().enumerate() {
+                let wmax = suffix[j].max(prefix[j + window - 1]);
+                let x = padded[rad + j];
+                *dst = O::from_unit(if wmax > 0.0 { unit(x / wmax) } else { 0.0 });
+            }
+        },
+    );
 }

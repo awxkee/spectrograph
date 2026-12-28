@@ -30,7 +30,7 @@
 #![allow(clippy::excessive_precision, clippy::manual_clamp)]
 use num_traits::real::Real;
 use num_traits::{AsPrimitive, MulAdd, Num, Zero};
-use pic_scale::{ImageSize, Resampling, ResamplingFunction};
+use pic_scale::{ImageSize, Resampling, ResamplingFunction, Scaler, ThreadingPolicy};
 use std::fmt::{Debug, Display};
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
 use std::sync::Arc;
@@ -183,13 +183,43 @@ pub enum Interpolator {
     SuperHighQuality,
 }
 
+// Bound the number of workers per render, including the calling thread.
+const MAX_THREADS: usize = 8;
+
+fn worker_count(cells: usize, cells_per_worker: usize) -> usize {
+    let n = cells / cells_per_worker;
+    if !cfg!(feature = "parallel") || cfg!(target_family = "wasm") || n < 2 {
+        return 1;
+    }
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    n.min(available).min(MAX_THREADS)
+}
+
+#[cfg(feature = "parallel")]
+fn worker_pool(cells: usize, cells_per_worker: usize) -> Option<novtb::ThreadPool> {
+    let n = worker_count(cells, cells_per_worker);
+    (n > 1).then(|| novtb::ThreadPool::new(n))
+}
+
 impl Interpolator {
-    pub(crate) fn to_pic_scale(self) -> ResamplingFunction {
-        match self {
+    fn scaler(self, src: ImageSize, dst: ImageSize) -> Scaler {
+        let filter = match self {
             Interpolator::Fast => ResamplingFunction::MitchellNetravalli,
             Interpolator::HighQuality => ResamplingFunction::Lanczos3,
             Interpolator::SuperHighQuality => ResamplingFunction::Lanczos4,
+        };
+        let mut scaler = Scaler::new(filter).set_multi_step_upsampling(true);
+        // Parallel two-axis filters materialize an intermediate image. Keep streaming
+        // when the axes scale in opposite directions, where that image can be huge.
+        if (src.width <= dst.width && src.height <= dst.height)
+            || (src.width >= dst.width && src.height >= dst.height)
+        {
+            let n = worker_count(dst.width.saturating_mul(dst.height), 128 * 1024);
+            if n > 1 {
+                scaler.set_threading_policy(ThreadingPolicy::Fixed(n));
+            }
         }
+        scaler
     }
 }
 
@@ -202,20 +232,14 @@ pub fn create_context(
     out_width: usize,
     out_height: usize,
 ) -> Result<SpectrographContext, SpectrographError> {
-    let resizer =
-        pic_scale::Scaler::new(interpolator.to_pic_scale()).set_multi_step_upsampling(true);
+    let src = ImageSize::new(in_width, in_height);
+    let dst = ImageSize::new(out_width, out_height);
+    let resizer = interpolator.scaler(src, dst);
     let plan = resizer
-        .plan_planar_resampling16(
-            ImageSize::new(in_width, in_height),
-            ImageSize::new(out_width, out_height),
-            12,
-        )
+        .plan_planar_resampling16(src, dst, 12)
         .map_err(|x| SpectrographError::Generic(x.to_string()))?;
     let plan2 = resizer
-        .plan_planar_resampling_f32(
-            ImageSize::new(in_width, in_height),
-            ImageSize::new(out_width, out_height),
-        )
+        .plan_planar_resampling_f32(src, dst)
         .map_err(|x| SpectrographError::Generic(x.to_string()))?;
     Ok(SpectrographContext {
         scaler: plan,
