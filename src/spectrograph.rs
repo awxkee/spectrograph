@@ -29,7 +29,7 @@
 use crate::cache::{LUT_F32_STEPS, LUT12_SIZE, colormap_lut_12bit, colormap_lut_f32};
 use crate::err::{SpectrographError, try_vec};
 use crate::mla::fmla;
-use crate::normalizer::{NormFloat, PowerCell, UnitSink, normalize, unit};
+use crate::normalizer::{NormFloat, PowerCell, UnitSink, normalize};
 use crate::{Interpolator, SpectrographFrame, SpectrographOptions};
 use num_complex::Complex;
 use pic_scale::{ImageSize, ImageStore, ImageStoreMut, Resampling};
@@ -78,9 +78,9 @@ fn validate_plan<T: Copy, const N: usize>(
     Ok(())
 }
 
-/// Writes one row of packed `[r, g, b, 255]` colors as RGB (`N = 3`) or RGBA (`N = 4`).
+/// Writes packed `[r, g, b, 255]` colors as RGB (`N = 3`) or RGBA (`N = 4`).
 #[inline(always)]
-fn write_row<S: Copy, const N: usize>(src: &[S], dst: &mut [u8], color: impl Fn(S) -> u32) {
+fn write_pixels<S: Copy, const N: usize>(src: &[S], dst: &mut [u8], color: impl Fn(S) -> u32) {
     if N == 4 {
         for (&s, px) in src.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
             *px = color(s).to_le_bytes();
@@ -111,33 +111,59 @@ fn write_row<S: Copy, const N: usize>(src: &[S], dst: &mut [u8], color: impl Fn(
     }
 }
 
-/// Resamples a normalized frame with `plan` and colors it.
-fn resample_and_color<S: UnitSink + std::fmt::Debug, const N: usize>(
-    norm: &[S],
+/// Reuse the normalized plane at native size. Otherwise drop it before allocating the color image.
+fn resample<S: UnitSink + std::fmt::Debug>(
+    norm: Vec<S>,
     src_size: ImageSize,
     dst_size: ImageSize,
-    plan: &Resampling<S, 1>,
+    plan: Option<&Resampling<S, 1>>,
     bit_depth: usize,
-    color: impl Fn(S) -> u32,
-) -> Result<Vec<u8>, SpectrographError> {
-    validate_plan(plan, src_size, dst_size)?;
-    let row_bytes = dst_size.width * N;
-    let mut img = try_vec![0u8; row_bytes * dst_size.height];
-    let mut resized =
-        ImageStoreMut::<S, 1>::try_alloc_with_depth(dst_size.width, dst_size.height, bit_depth)
-            .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-    let s_frame = ImageStore::<S, 1>::borrow(norm, src_size.width, src_size.height)
+    make_plan: impl FnOnce() -> Result<Arc<Resampling<S, 1>>, pic_scale::PicScaleError>,
+) -> Result<Vec<S>, SpectrographError> {
+    if let Some(plan) = plan {
+        validate_plan(plan, src_size, dst_size)?;
+    }
+    if src_size == dst_size {
+        return Ok(norm);
+    }
+    let owned;
+    let plan = match plan {
+        Some(plan) => plan,
+        None => {
+            owned = make_plan().map_err(|x| SpectrographError::Generic(x.to_string()))?;
+            owned.as_ref()
+        }
+    };
+    let mut pixels = try_vec![S::default(); dst_size.width * dst_size.height];
+    let mut resized = ImageStoreMut::<S, 1>::borrow(&mut pixels, dst_size.width, dst_size.height)
+        .map_err(|x| SpectrographError::Generic(x.to_string()))?;
+    resized.bit_depth = bit_depth;
+    let s_frame = ImageStore::<S, 1>::borrow(&norm, src_size.width, src_size.height)
         .map_err(|x| SpectrographError::Generic(x.to_string()))?;
     plan.resample(&s_frame, &mut resized)
         .map_err(|x| SpectrographError::Generic(x.to_string()))?;
-    for (src_row, dst_row) in resized
-        .buffer
-        .borrow()
-        .chunks_exact(dst_size.width)
-        .zip(img.chunks_exact_mut(row_bytes))
-    {
-        write_row::<S, N>(src_row, dst_row, &color);
+    Ok(pixels)
+}
+
+fn colorize<S: Copy + Sync, const N: usize>(
+    pixels: &[S],
+    color: impl Fn(S) -> u32 + Sync,
+) -> Result<Vec<u8>, SpectrographError> {
+    let mut img = try_vec![0u8; pixels.len() * N];
+    #[cfg(feature = "parallel")]
+    if let Some(pool) = crate::worker_pool(pixels.len(), 192 * 1024) {
+        use novtb::{ParallelZonedIterator, TbSliceMut};
+
+        // Split on whole groups of four pixels so only the last chunk can have a tail.
+        const CHUNK: usize = 16 * 1024;
+        img.tb_par_chunks_mut(CHUNK * N)
+            .for_each_enumerated(&pool, |i, dst| {
+                let start = i * CHUNK;
+                write_pixels::<S, N>(&pixels[start..start + dst.len() / N], dst, &color);
+            });
+        return Ok(img);
     }
+    write_pixels::<S, N>(pixels, &mut img, color);
     Ok(img)
 }
 
@@ -169,35 +195,30 @@ where
 
     let src_size = ImageSize::new(width, height);
     let dst_size = ImageSize::new(out_width, out_height);
-    let scaler = || {
-        pic_scale::Scaler::new(options.interpolator.to_pic_scale()).set_multi_step_upsampling(true)
-    };
+    let scaler = || options.interpolator.scaler(src_size, dst_size);
 
     if accurate {
         let norm = normalize::<T, P, f32>(frame.data.as_ref(), options.normalizer, width)?;
-        let plan: Arc<Resampling<f32, 1>> = match &options.context {
-            Some(ctx) => ctx.scaler_accurate.clone(),
-            None => scaler()
-                .plan_planar_resampling_f32(src_size, dst_size)
-                .map_err(|x| SpectrographError::Generic(x.to_string()))?,
-        };
+        let plan = options
+            .context
+            .as_ref()
+            .map(|ctx| ctx.scaler_accurate.as_ref());
+        let pixels = resample(norm, src_size, dst_size, plan, 0, || {
+            scaler().plan_planar_resampling_f32(src_size, dst_size)
+        })?;
         let lut = colormap_lut_f32(options.colormap);
-        resample_and_color::<f32, N>(&norm, src_size, dst_size, plan.as_ref(), 0, |x| {
-            // Resampling may overshoot [0, 1].
-            lut[((unit(x) * LUT_F32_STEPS as f32 + 0.5) as usize).min(LUT_F32_STEPS)]
+        colorize::<f32, N>(&pixels, |x| {
+            // Saturating float-to-unsigned casts map NaN and negatives to zero.
+            lut[((x * LUT_F32_STEPS as f32 + 0.5) as usize).min(LUT_F32_STEPS)]
         })
     } else {
         let norm = normalize::<T, P, u16>(frame.data.as_ref(), options.normalizer, width)?;
-        let plan: Arc<Resampling<u16, 1>> = match &options.context {
-            Some(ctx) => ctx.scaler.clone(),
-            None => scaler()
-                .plan_planar_resampling16(src_size, dst_size, 12)
-                .map_err(|x| SpectrographError::Generic(x.to_string()))?,
-        };
+        let plan = options.context.as_ref().map(|ctx| ctx.scaler.as_ref());
+        let pixels = resample(norm, src_size, dst_size, plan, 12, || {
+            scaler().plan_planar_resampling16(src_size, dst_size, 12)
+        })?;
         let lut = colormap_lut_12bit(options.colormap);
-        resample_and_color::<u16, N>(&norm, src_size, dst_size, plan.as_ref(), 12, |x| {
-            lut[(x as usize).min(LUT12_SIZE - 1)]
-        })
+        colorize::<u16, N>(&pixels, |x| lut[(x as usize).min(LUT12_SIZE - 1)])
     }
 }
 

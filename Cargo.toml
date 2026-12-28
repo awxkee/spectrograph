@@ -1,6 +1,6 @@
 [package]
 name = "spectrograph"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Spectrogram and scalogram rendering"
 readme = "README.md"
@@ -9,16 +9,24 @@ license = "BSD-3-Clause OR Apache-2.0"
 authors = ["Radzivon Bartoshyk"]
 documentation = "https://github.com/awxkee/spectrograph"
 categories = ["algorithms", "science"]
-homepage = "https://github.com/awxkee/spectrograph"
 repository = "https://github.com/awxkee/spectrograph"
 exclude = ["*.jpg", "/assets", "*.png", "*.sh", "/assets/*"]
 rust-version = "1.89.0"
 
+[features]
+default = ["parallel"]
+parallel = ["dep:novtb"]
+
 [dependencies]
 num-traits = "0.2.19"
 num-complex = "0.4.6"
-pxfm = "0.2.0"
-pic-scale = "0.7.15"
+pxfm = "0.2.3"
+pic-scale = "0.7.18"
+novtb = { version = "0.2.1", optional = true }
+
+[[bench]]
+name = "render"
+harness = false
 
 [package.metadata.docs.rs]
 # To build locally:
